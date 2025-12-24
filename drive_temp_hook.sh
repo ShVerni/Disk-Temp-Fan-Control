@@ -1,25 +1,13 @@
 #!/bin/bash
 
-# Based on https://github.com/kowalcj0/TrueNAS-Scale-scripts/blob/master/get_hdd_temp.sh
-
-# See https://sharats.me/posts/shell-script-best-practices/
-set -o errexit
-set -o nounset
-set -o pipefail
-if [[ "${TRACE-0}" == "1" ]]; then
-  set -o xtrace
-fi
-
 # Full path to 'smartctl' program:
 smartctl=$(which smartctl)
-
-# Choose one of the following two methods to specify the drives you want to monitor:
 
 # 1. A string constant; just key in the devices you want to report on here:
 drives="/dev/sda /dev/sdb /dev/sdc"
 
-# 2. A smartctl-based function:
 
+# 3. A smartctl-based function:
 get_smart_drives()
 {
   gs_smartdrives=""
@@ -31,7 +19,7 @@ get_smart_drives()
       gs_smartdrives="${gs_smartdrives} ${gs_drive}"
     fi
   done
-  #echo "${gs_smartdrives}"
+  echo "${gs_smartdrives}"
 }
 
 # Uncomment the next line to use the function to get the drives:
@@ -43,8 +31,9 @@ get_smart_drives()
 #############################
 
 #echo "=== DRIVES ==="
-while :
-do
+
+set_pwm()
+{
   hottest=0
   for drive in ${drives}; do
     temp=$("${smartctl}" -A "${drive}" | grep "194 Temperature" | awk '{print $10}')
@@ -75,7 +64,15 @@ do
   then
     pwm=$( awk "BEGIN { printf(\"%.0f\", 18.5833 * ${hottest} - 618.4167)}")
   fi
-  #echo PWM "$pwm"
-  curl "http://Fabrica:Fabrica@fanhub.local/actors/add?actorName=fancontrol&actionID=1&payload=${pwm}" > /dev/null 2>&1
+  #echo "$pwm"
+  curl -s -o /dev/null "http://Fabrica:Fabrica@fanhub.local/actors/add?actorName=fancontrol&actionID=1&payload=${pwm}"
+  unset hottest
+  unset temp
+  unset pwm
+}
+
+while true
+do
+  set_pwm
   sleep 10
 done
