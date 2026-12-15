@@ -1,78 +1,48 @@
 #!/bin/bash
+# Sets the FanHub fan PWM from the hottest drive temperature.
+# Temperatures come from the 'drivetemp' kernel module (SATA drives only).
 
-# Full path to 'smartctl' program:
-smartctl=$(which smartctl)
+FANHUB="http://fanhub.local"                 # or the ESP32's reserved IP
+AUTH_FILE="$(dirname "$0")/.fanhub_curl"     # curl config with credentials (chmod 600)
+# Drives to monitor, space-separated. Empty = all SATA drives.
+# /dev/disk/by-id/... paths are recommended, since /dev/sdX names can change between boots.
+DRIVES=""
+INTERVAL=10                                  # seconds between updates
+MIN_T=35; MAX_T=47                           # linear ramp between these temps (°C)
+MIN_PWM=32; MAX_PWM=255
 
-# 1. A string constant; just key in the devices you want to report on here:
-drives="/dev/sda /dev/sdb /dev/sdc"
+# Only one copy runs at a time
+exec 9>/run/drive_temp_hook.lock
+flock -n 9 || exit 0
 
-
-# 3. A smartctl-based function:
-get_smart_drives()
-{
-  gs_smartdrives=""
-  gs_drives=$("${smartctl}" --scan | awk '{print $1}')
-
-  for gs_drive in ${gs_drives}; do
-    gs_smart_flag=$("${smartctl}" -i "${gs_drive}" | egrep "SMART support is:[[:blank:]]+Enabled" | awk '{print $4}')
-    if [ "$gs_smart_flag" = "Enabled" ]; then
-      gs_smartdrives="${gs_smartdrives} ${gs_drive}"
-    fi
+while true; do
+  # Resolve selected drives to kernel names (e.g. sda), re-checked each loop in case they change
+  selected=" "
+  for d in $DRIVES; do
+    r=$(readlink -f "$d") && selected+="${r##*/} "
   done
-  echo "${gs_smartdrives}"
-}
 
-# Uncomment the next line to use the function to get the drives:
-#drives=$(get_smart_drives)
-
-
-#############################
-# Drive temperatures:
-#############################
-
-#echo "=== DRIVES ==="
-
-set_pwm()
-{
-  hottest=0
-  for drive in ${drives}; do
-    temp=$("${smartctl}" -A "${drive}" | grep "194 Temperature" | awk '{print $10}')
-    if [ -z "${temp}" ]; then
-      temp=$("${smartctl}" -A "${drive}" | grep "190 Temperature_Case" | awk '{print $10}')
+  hottest=-1
+  for h in /sys/class/hwmon/hwmon*; do
+    [ "$(< "$h/name")" = drivetemp ] || continue
+    if [ -n "$DRIVES" ]; then
+      for b in "$h"/device/block/*; do dev=${b##*/}; done
+      [[ "$selected" == *" $dev "* ]] || continue
     fi
-    if [ -z "${temp}" ]; then
-      temp=$("${smartctl}" -A "${drive}" | grep "190 Airflow_Temperature" | awk '{print $10}')
-    fi
-    if [ -z "${temp}" ]; then
-      temp=$("${smartctl}" -A "${drive}" | grep "Current Drive Temperature" | awk '{print $4}')
-    fi
-    if [ -z "${temp}" ]; then
-      temp="0"
-    fi
-    # echo "$drive": "$temp"
-    # if [ $(("temp")) -gt "$hottest" ]; then # Alternative POSIX-like syntax
-    if (($(("temp")) > "$hottest")); then
-      hottest=$(("temp"))
-    fi
+    t=$(< "$h/temp1_input") 2>/dev/null || continue
+    t=$(( t / 1000 ))
+    (( t > hottest )) && hottest=$t
   done
-  #echo Hottest "$hottest"
-  pwm=32
-  if (("$hottest" > 47))
-  then
-    pwm=255
-  elif (("$hottest" > 34))
-  then
-    pwm=$( awk "BEGIN { printf(\"%.0f\", 18.5833 * ${hottest} - 618.4167)}")
+  #echo "Hottest: $hottest"
+
+  if   (( hottest < 0 ));      then pwm=$MAX_PWM   # no temps readable: fail safe
+  elif (( hottest >= MAX_T )); then pwm=$MAX_PWM
+  elif (( hottest <= MIN_T )); then pwm=$MIN_PWM
+  else pwm=$(( MIN_PWM + (hottest - MIN_T) * (MAX_PWM - MIN_PWM) / (MAX_T - MIN_T) ))
   fi
-  #echo "$pwm"
-  curl -s -o /dev/null "http://Fabrica:Fabrica@fanhub.local/actors/add?actorName=fancontrol&actionID=1&payload=${pwm}"
-  unset hottest
-  unset temp
-  unset pwm
-}
+  #echo "PWM: $pwm"
 
-while true
-do
-  set_pwm
-  sleep 10
+  curl -s -o /dev/null --max-time 5 -K "$AUTH_FILE" \
+    "${FANHUB}/actors/add?actorName=FanControl&actionID=1&payload=${pwm}"
+  sleep "$INTERVAL"
 done

@@ -48,17 +48,35 @@ Plug in power form the computer power supply, then hook up the fan or fans, and 
 
 ### Script drive_temp_hook.sh
 
-The [drive_temp_hook.sh](drive_temp_hook.sh) script should be copied to the host computer. This script use `smartctl` from [smartmontools](https://www.smartmontools.org/). You should be able to install `smartmontools` from your package manager (apt, yum, etc...), or there are instructions on their website.
-
-The script runs every 10 seconds in an infinite loop and checks a list of disks for the hottest disk. That list should be updated to include all the relevant disks. Alternatively, all disks can be monitored by uncommenting the `smartctl-based function` in the script. Adjust the time of the loop as desired.
-
-The script uses a linear fan curve to map the disk temperatures between 35-47 C to PWM values between 32-255. Customize these values and fan curve as needed.
-
-The line reading:
+The [drive_temp_hook.sh](drive_temp_hook.sh) script should be copied to the host computer. It reads drive temperatures from the Linux `drivetemp` kernel module (loaded by default on TrueNAS Scale), so no extra tools are needed. To check which drives it sees:
 ```shell
-curl "http://Fabrica:Fabrica@fanhub.local/actors/add?actor=fancontrol&id=1&payload=${pwm}" > /dev/null 2>&1
+for h in /sys/class/hwmon/hwmon*; do
+  [ "$(cat $h/name)" = drivetemp ] && echo "$h $(ls $h/device/block) $(( $(cat $h/temp1_input) / 1000 ))°C"
+done
 ```
-will need to be updated from the default user name and password to whichever one was set in the web interface. Also, sometimes the mDNS address `fanhub.local` will take a few minutes to update or be flakey, so that can be substituted with the IP address for more reliability if one is reserved for the ESP32.
+
+> [!NOTE]
+> `drivetemp` only reports SATA drives. NVMe and SAS drives are not included.
+
+The script runs every 10 seconds in an infinite loop, finds the hottest drive, and sends a PWM value to the ESP32. Only one copy can run at a time (it holds a lock on `/run/drive_temp_hook.lock`). If no drive temperatures can be read, the fans are set to full speed as a fail-safe.
+
+The settings at the top of the script control the behavior:
+- `FANHUB`: address of the ESP32. The mDNS address `fanhub.local` can take a few minutes to update or be flakey, so use the ESP32's IP address if one is reserved for it.
+- `DRIVES`: which drives to monitor, space-separated. Leave empty to use all SATA drives. Use `/dev/disk/by-id/...` paths (see `ls -l /dev/disk/by-id/`) rather than `/dev/sdX`, since `sdX` names can change between boots. If none of the listed drives can be read, the fans go to full speed.
+- `INTERVAL`: seconds between updates.
+- `MIN_T`/`MAX_T` and `MIN_PWM`/`MAX_PWM`: the linear fan curve. By default, disk temperatures between 35-47 C map to PWM values between 32-255.
+
+#### Credentials
+
+The FanHub user name and password are read from a curl config file named `.fanhub_curl` in the same directory as the script, so they never appear on the command line or in logs. Create it with the user name and password set in the web interface, and make it readable only by root:
+```shell
+cat > .fanhub_curl <<'EOF'
+digest
+user = "Fabrica:Fabrica"
+EOF
+chmod 600 .fanhub_curl
+```
+Remove the `digest` line if your device uses basic authentication. This file is in `.gitignore`; never commit it.
 
 If you need to test or troubleshoot, uncomment the `echo` statements in the script. It's not recommended to leave those uncommented when not testing.
 
@@ -66,6 +84,6 @@ If you need to test or troubleshoot, uncomment the `echo` statements in the scri
 
 The [temp_launcher.sh](temp_launcher.sh) script is intended to be used from a cron job or similar, and should be placed in the same directory as the `drive_temp_hook.sh` script.
 
-This script will check if the `drive_temp_hook.sh` is running, and if not, will start it. A cron interval of 5 minutes (`*/5 * * * *`) is a good starting point to ensure the `drive_temp_hook.sh` script is always running.
+This script starts `drive_temp_hook.sh` in the background. If it's already running, the new copy exits immediately because of the lock. A cron interval of 5 minutes (`*/5 * * * *`) is a good starting point to ensure the `drive_temp_hook.sh` script is always running.
 
-If you need to test or troubleshoot, uncomment the `echo` statements in the script. It's not recommended to leave those uncommented when not testing.
+Run the cron job as root (on TrueNAS Scale: **System → Advanced → Cron Jobs**, user `root`) and don't use `sudo` in the command. On TrueNAS, `sudo` logs every command run inside it, which floods the system logs every 10 seconds.
